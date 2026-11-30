@@ -1,0 +1,594 @@
+# sure-benchmark — machine-readable invariants
+# Status: specified (not hardened). No measured run is claimed as hardened.
+part: sure-benchmark
+version: 0.1.0
+spec_version: 1
+status: specified
+license: AGPL-3.0-or-later OR LicenseRef-Commercial
+owner: sure-benchmark owner agent
+brain:
+  name: sure-benchmark
+  dir: <sure-benchmark checkout>
+contracts:
+  result_schema: 1
+  pin_schema: 1
+  comparison: within-one-run-only
+
+invariants:
+  - id: BENCH-001
+    title: Exact npm pins and committed lockfiles
+    statement: >
+      Every npm dependency used by a run is declared at an exact version and
+      installed from a committed lockfile; verify:pins exits non-zero on any
+      manifest or installed-version drift.
+    type: reproducibility
+    enforcement:
+      - package.json declares exact versions with no carets or ranges
+      - three lockfiles are committed for the root, arms/dom and arms/ui-sdk
+      - scripts/verify-pins.mjs compares manifest and installed versions
+      - CI runs npm ci then npm run verify:pins
+    evidence:
+      - scripts/verify-pins.mjs
+      - .github/workflows/ci.yml
+      - package.json
+      - arms/dom/package-lock.json
+      - arms/ui-sdk/package-lock.json
+      - "npm run verify:pins: all declared pins match (2026-11-30)"
+    status: implemented
+    failure: PIN_DRIFT — refuse to start and write no result
+
+  - id: BENCH-002
+    title: Exact runtime, model and API pins
+    statement: >
+      Runtime, model, model-file and provider-API pins are exact and immutable:
+      Node full major.minor.patch, exact provider model id, positive model-file
+      SHA-256, exact llama.cpp build and commit, and exact API version. No
+      alias, major-only range, floating tag or environment-selected unpinned id
+      is permitted.
+    type: reproducibility
+    enforcement:
+      - pins.json requires full versions and immutable identifiers
+      - measured-run preflight refuses incomplete runtime/model identity
+      - verify-pins checks every pin kind, including Node, Python and models
+    evidence:
+      - pins.json
+      - "pins.json: node version is \"22\" (not exact)"
+      - "pins.json: local model is an alias supplied by BENCH_MODEL"
+      - scripts/verify-pins.mjs skips node, python and model kinds
+    status: specified
+    failure: PIN_DRIFT — refuse to start
+
+  - id: BENCH-003
+    title: Complete run-identity digest
+    statement: >
+      Every result records one run-identity digest over all number-affecting
+      inputs: dependency pins and lockfiles, prompt, fixture, verifier, harness,
+      arm drivers, tool contracts, provider adapter, temperature, max tokens,
+      max turns, trial count and the harness git commit.
+    type: reproducibility
+    enforcement:
+      - canonical identity object is built in the run preflight
+      - a measured result is refused when any identity digest is absent
+      - identity object and its sha256 are stored in the result
+    evidence:
+      - src/harness.mjs (current record has pinsDigest and fixtureDigest only)
+      - scripts/bench.mjs (meta has trials, fixtureDigest and pinsDigest only)
+      - results/measured-2026-11-27T07-57-10-789Z.json
+    status: specified
+    failure: RUN_IDENTITY_INCOMPLETE — no result written
+
+  - id: BENCH-004
+    title: Provider-reported tokens only
+    statement: >
+      Prompt and completion token counts are accepted only from the provider's
+      usage report. If any call omits usage, every token aggregate for that
+      trial is null; tokens are never estimated from characters, words,
+      heuristics or hardcoded constants.
+    type: integrity
+    enforcement:
+      - mergeUsage sets promptTokens and completionTokens to null on missing usage
+      - publicUsage hides partial values
+      - summarise suppresses a token median unless every trial reported tokens
+    evidence:
+      - src/metrics.mjs
+      - src/report.mjs
+      - "test/harness.test.mjs: harness accumulates only provider-reported token usage"
+      - "test/harness.test.mjs: missing usage stays missing — never estimated"
+    status: tested
+    failure: USAGE_MISSING — null values, token aggregate suppressed
+
+  - id: BENCH-005
+    title: Cache-aware token accounting
+    statement: >
+      Cached and uncached provider tokens are recorded separately or explicitly
+      declared unrecorded; token totals never silently mix them.
+    type: integrity
+    enforcement:
+      - provider adapters record cache read/write token fields when supplied
+      - result schema carries a cacheState field
+      - reports label cache state alongside token totals
+    evidence:
+      - providers/openrouter.mjs keeps only prompt_tokens and completion_tokens
+      - no cache field in src/harness.mjs or the result schema
+    status: specified
+    failure: USAGE_MISSING — cache state null, token aggregate labelled partial
+
+  - id: BENCH-006
+    title: Observed latency with provenance
+    statement: >
+      Provider latency is provider-reported when the provider supplies it. When
+      it does not, each call's latency is measured directly with a monotonic
+      clock around that call and stored with provenance observed. Latency is
+      never estimated or derived by subtracting arm or browser timings from wall
+      clock.
+    type: integrity
+    enforcement:
+      - provider-reported latency is copied verbatim when present
+      - otherwise performance.now() is sampled immediately before and after the provider call
+      - result field latencySource is provider or observed
+      - publication rejects a latency value without provenance
+    evidence:
+      - src/harness.mjs (direct timing exists; field is misnamed providerLatencyMs)
+      - src/harness.mjs (per-turn median of observed latencies)
+      - src/report.mjs labels the column Model ms/turn
+    status: specified
+    failure: USAGE_MISSING analogue — latency null, never estimated
+
+  - id: BENCH-007
+    title: Provider-reported cost only
+    statement: >
+      Monetary cost is accepted only from provider billing or usage for the
+      exact run. If absent, cost is null; it is never computed from token counts
+      multiplied by a public price table. Any price-derived figure is labelled
+      estimated and excluded from measured results.
+    type: integrity
+    enforcement:
+      - optional provider cost field is copied verbatim
+      - result schema separates measured_cost from estimated_cost
+      - report prints not reported for null cost
+    evidence:
+      - no cost field in src/harness.mjs or src/report.mjs
+      - README What is measured lists tokens but not cost
+      - no result JSON contains a cost field
+    status: specified
+    failure: COST_MISSING — null, aggregate suppressed
+
+  - id: BENCH-008
+    title: Failed and aborted trials are retained
+    statement: >
+      Every trial that starts is retained with its error, stop reason, trace and
+      all verdict checks, including failed, aborted, timed-out and max-turn
+      trials. No failure is dropped or retried in place.
+    type: integrity
+    enforcement:
+      - runArm catches errors and returns a graded trial
+      - runBenchmark pushes every trial regardless of verdict
+      - dispose runs in finally and cannot replace a result
+      - renderMarkdown counts failed trials in the denominator
+    evidence:
+      - src/harness.mjs
+      - "test/harness.test.mjs: stub arms fail the shared verifier instead of being silently skipped"
+      - RESULTS.md documents a retained 0/3 failed local run
+    status: tested
+    failure: TRIAL_FAILED — retained with error, verdict and trace
+
+  - id: BENCH-009
+    title: Fixed denominator and no optional stopping
+    statement: >
+      The denominator (planned trials multiplied by planned arms) is fixed
+      before the first call, recorded in the run, and never changed by optional
+      stopping, retries or post-hoc arm removal. Actual started trials must
+      equal the declared denominator.
+    type: integrity
+    enforcement:
+      - trials and arm list are recorded before the first call
+      - post-run validation compares started trials with the declared denominator
+      - a mismatch invalidates the run rather than adjusting the denominator
+    evidence:
+      - src/harness.mjs records trialsDeclared
+      - no check compares trialsDeclared with executed trial count
+      - scripts/bench.mjs computes trials before the run
+    status: specified
+    failure: TRIAL_DENOMINATOR_MISMATCH — result retained but not publishable
+
+  - id: BENCH-010
+    title: Append-only immutable results
+    statement: >
+      A published result is immutable and append-only: reruns create a new run
+      id and new artifacts; no edit, overwrite, truncation or silent
+      regeneration is permitted.
+    type: integrity
+    enforcement:
+      - write-once storage and a manifest with per-artifact sha256
+      - refuse to overwrite an existing run id
+      - atomic write of JSON and Markdown as one artifact pair
+    evidence:
+      - scripts/bench.mjs creates timestamped new files and never edits old ones
+      - results/ is gitignored and has no manifest or overwrite guard
+      - timestamp has millisecond resolution, so collision is possible
+    status: specified
+    failure: IMMUTABLE_VIOLATION — refuse the write, keep the original
+
+  - id: BENCH-011
+    title: Comparability preflight rejects drift
+    statement: >
+      assertComparable rejects any pair differing in mode, provider, pins digest
+      or fixture digest, and is invoked before every published comparison table.
+    type: safety
+    enforcement:
+      - assertComparable throws on mode, provider, pinsDigest or fixtureDigest drift
+      - report generation calls the guard before rendering a comparison
+    evidence:
+      - src/report.mjs
+      - "test/harness.test.mjs: comparability guard blocks selftest vs measured and pin drift"
+      - assertComparable is not called by scripts/bench.mjs or renderMarkdown
+    status: implemented
+    failure: NOT_COMPARABLE — no table emitted
+
+  - id: BENCH-012
+    title: No cross-run or cross-workload comparison
+    statement: >
+      No cross-run or cross-workload comparison is published. Publishable
+      comparisons are between arms inside one result record with identical full
+      identity: pins, prompt, fixture, harness commit, model revision, config,
+      environment and trial count. Two separate runs are never compared as a
+      headline result.
+    type: fairness
+    enforcement:
+      - comparison API accepts one run id, not a list of reports
+      - reject differing prompt, harness, model, revision, config or environment digests
+      - docs lint rejects cross-run tables
+    evidence:
+      - src/report.mjs guard covers only mode, provider, pinsDigest and fixtureDigest
+      - test/harness.test.mjs comparability test
+      - README and RESULTS.md state the rule but no test enforces the full identity
+    status: specified
+    failure: NOT_COMPARABLE — both artifacts kept, no table
+
+  - id: BENCH-013
+    title: Sanitised environment is recorded per run
+    statement: >
+      Every measured run records a sanitised environment sufficient to reproduce
+      it: OS and kernel, CPU model and count, RAM, accelerator and driver,
+      runtime build, provider endpoint class, model revision and file hash,
+      cache state, timezone and run date. No private host, path or credential is
+      recorded.
+    type: reproducibility
+    enforcement:
+      - measured-run preflight captures an environment object
+      - environment object is stored in the result
+      - private values are redacted before storage
+    evidence:
+      - RESULTS.md has a sanitised host profile for Run 2 only
+      - result JSON files have no environment object
+    status: specified
+    failure: ENV_MISSING — measured result is not publishable
+
+  - id: BENCH-014
+    title: Durable artifact behind every published number
+    statement: >
+      Every published number resolves to a durable, content-addressed artifact
+      whose recorded identity matches the published table, and the reproduction
+      command and required environment variables are documented.
+    type: reproducibility
+    enforcement:
+      - result manifest maps each table to a sha256-pinned artifact
+      - publication check verifies the artifact hash and identity
+      - reproduction procedure is versioned with the docs
+    evidence:
+      - RESULTS.md cites gitignored local result paths
+      - no artifact hash appears in README.md or RESULTS.md
+      - no committed results manifest
+    status: specified
+    failure: ARTIFACT_MISSING — number withdrawn from publication
+
+  - id: BENCH-015
+    title: Arm and trial isolation
+    statement: >
+      Each trial gets fresh state, a fresh browser or store and a unique
+      session; arms share no mutable cache, session or in-memory store.
+      Provider-side cache state is controlled or disclosed. Disposal failure
+      cannot erase or mutate a completed trial.
+    type: fairness
+    enforcement:
+      - per-trial factory creates a fresh arm and fixture clone
+      - every browser arm creates a new browser and unique session
+      - server deletes sessions after the trial
+      - cache flags are recorded in run identity
+      - dispose errors are logged, never propagated over a result
+    evidence:
+      - src/harness.mjs creates an arm per trial and disposes in finally
+      - arms/server.mjs issues a randomUUID session per arm
+      - no isolation test exists
+      - server sessions are never deleted
+    status: specified
+    failure: TRIAL_FAILED with isolation_error — result retained
+
+  - id: BENCH-016
+    title: Accurate asymmetry disclosure
+    statement: >
+      Every non-identical arm property is disclosed in arms/README.md:
+      mechanism versus guarantee, presentation layer, tool and read strategy,
+      per-arm system prompt and task hints, screen changes after a failed run,
+      and provider or cache differences. Disclosures are versioned with the run.
+    type: fairness
+    enforcement:
+      - disclosure checklist is reviewed for every run
+      - per-arm prompt and tool-contract text is hashed into the run identity
+      - a screen or prompt change after a failed attempt creates a new run
+    evidence:
+      - arms/README.md lists disclosed asymmetries
+      - providers/tool-contracts.mjs contains task-specific per-arm hints
+      - RESULTS.md discloses the taxable screen fix after the 0/3 failure
+      - no prompt/contract hash or run-level disclosure version exists
+    status: specified
+    failure: DISCLOSURE_INCOMPLETE — result not publishable
+
+  - id: BENCH-017
+    title: One shared verifier
+    statement: >
+      One shared verifier defines correctness for every arm; expected values
+      derive from the original fixture plus exactly one authorised correction,
+      never from arm output; no arm-specific override exists.
+    type: safety
+    enforcement:
+      - verifyResult is called by runArm for every arm and trial
+      - expected state is computed from the original fixture and fixed TARGET
+      - no arm imports or defines an alternative success rule
+    evidence:
+      - src/verdict.mjs
+      - src/harness.mjs
+      - "test/harness.test.mjs: shared verifier rejects the uncorrected fixture and accepts exactly one correction"
+      - "test/harness.test.mjs: verifier catches collateral changes and forged totals"
+    status: tested
+    failure: TRIAL_FAILED — verdict checks retained
+
+  - id: BENCH-018
+    title: Dated, labelled citations
+    statement: >
+      Every external figure cites a primary source with an ISO date; secondary
+      and independent sources are labelled; external figures are never presented
+      as this project's measurements, and characters are never converted to
+      tokens.
+    type: legal
+    enforcement:
+      - pins.json sources require id, type, date, title and url
+      - docs lint rejects an external figure without a dated source
+      - report keeps characters and tokens in separate columns
+    evidence:
+      - pins.json sources block
+      - README Sources section labels primary, secondary and independent
+      - RESULTS.md limitations state characters are not tokens
+    status: implemented
+    failure: CITATION_INVALID — claim removed until sourced
+
+  - id: BENCH-019
+    title: Synthetic fixture only
+    statement: >
+      The fixture is explicitly synthetic (fixture true), has exactly 20 line
+      items, and contains no real customer, invoice, PHI, PII or secret.
+    type: privacy
+    enforcement:
+      - loadInvoice requires fixture true and exactly 20 line items
+      - fixture is reviewed and marked synthetic in its description
+      - no real identifiers are permitted
+    evidence:
+      - src/workload.mjs
+      - fixtures/invoice.json
+      - test/harness.test.mjs loads the fixture
+    status: tested
+    failure: FIXTURE_DRIFT — refuse to start
+
+  - id: BENCH-020
+    title: No secrets, PII or private hosts
+    statement: >
+      No credential, PII, private hostname, internal path or endpoint appears in
+      the repository, results, fixtures, logs or error messages; secrets come
+      only from environment variables and are redacted from any diagnostic.
+    type: security
+    enforcement:
+      - environment-only credentials
+      - provider errors redact keys, URLs and local paths
+      - local secret and PII scan over working tree, history, results and logs
+      - empty allowlist security gate pinned by commit
+    evidence:
+      - .security-gate.json
+      - .github/workflows/ci-gate.yml
+      - providers/gemini.mjs puts the key in a query string with no redaction test
+      - no local reproducible secret scan
+    status: specified
+    failure: SECRET_LEAK — block publication, rotate if real
+
+  - id: BENCH-021
+    title: Dual AGPL or commercial licence
+    statement: >
+      The project is dual-licensed AGPL-3.0-or-later OR LicenseRef-Commercial;
+      every source file carries the SPDX header and the licence text states the
+      commercial alternative.
+    type: legal
+    enforcement:
+      - LICENSE.md contains the dual grant and SPDX expression
+      - every source file has the SPDX header
+      - package metadata points to LICENSE.md
+    evidence:
+      - LICENSE.md
+      - SPDX headers in src, providers and scripts
+      - package.json license field
+    status: implemented
+    failure: LICENSE_MISSING — do not distribute
+
+  - id: BENCH-022
+    title: Third-party notices retained
+    statement: >
+      Third-party licence notices are retained for every distributed
+      dependency, including @ui-sdk core and react (Apache-2.0), Playwright
+      (Apache-2.0) and React (MIT).
+    type: legal
+    enforcement:
+      - a THIRD-PARTY-NOTICES file is generated and committed
+      - CI checks notice coverage against the lockfiles
+    evidence:
+      - no consolidated notice file exists
+      - licence files exist only inside node_modules
+    status: specified
+    failure: NOTICE_MISSING — do not distribute
+
+  - id: BENCH-023
+    title: Selftest is quarantined
+    statement: >
+      mode selftest is never published or compared as a measurement: results
+      are stamped, Markdown carries a warning, and the comparability guard
+      rejects a selftest and measured mix.
+    type: safety
+    enforcement:
+      - fixture provider is mode selftest
+      - renderMarkdown emits a SELF-TEST ONLY warning
+      - assertComparable rejects a mode mismatch
+    evidence:
+      - src/providers.mjs
+      - src/report.mjs
+      - "test/harness.test.mjs: self-test mode is stamped and markdown carries the warning"
+      - "test/harness.test.mjs: comparability guard blocks selftest vs measured"
+    status: tested
+    failure: NOT_COMPARABLE — selftest excluded from tables
+
+  - id: BENCH-024
+    title: Minimum trials and honest spread
+    statement: >
+      A published performance comparison uses at least 3 trials per arm,
+      reports median with min and max, and makes no confidence-interval or
+      significance claim unless one is computed and its method stated. A single
+      trial is labelled a smoke test.
+    type: fairness
+    enforcement:
+      - measured preflight requires trials greater than or equal to 3
+      - report prints median and range
+      - publication rejects a significance claim without a method
+    evidence:
+      - src/report.mjs computes median and range
+      - scripts/bench.mjs defaults measured trials to 3 but allows 1
+      - README and RESULTS.md label single trials as smoke tests
+    status: specified
+    failure: TRIAL_COUNT_INSUFFICIENT — result labelled exploratory only
+
+open_items:
+  - id: OPEN-BENCH-001
+    question: >
+      Publish a pin-manifest snapshot per run, or embed the full manifest, so
+      bbb93c88 (Run 1) and 2b018097 (Run 2) remain resolvable without git
+      archaeology.
+    owner: owner
+    due: 2026-12-07
+    blocks: [BENCH-002, BENCH-003, BENCH-014]
+
+  - id: OPEN-BENCH-002
+    question: >
+      Publish content-addressed raw result artifacts and hashes instead of
+      treating results/ as local-only while the tables are public.
+    owner: owner
+    due: 2026-12-07
+    blocks: [BENCH-010, BENCH-014]
+
+  - id: OPEN-BENCH-003
+    question: >
+      Implement the complete BENCH-003 run-identity digest covering prompt,
+      harness, arm drivers, tool contracts, lockfiles, config and commit.
+    owner: owner
+    due: 2026-12-14
+    blocks: [BENCH-003, BENCH-012, BENCH-014]
+
+  - id: OPEN-BENCH-004
+    question: >
+      Rename providerLatencyMs to an observed-latency field, add provenance, and
+      state that latency is harness-observed rather than provider-reported.
+    owner: owner
+    due: 2026-12-07
+    blocks: [BENCH-006, BENCH-013]
+
+  - id: OPEN-BENCH-005
+    question: >
+      Capture provider-reported cost when available; otherwise publish null and
+      stop quoting cost comparisons.
+    owner: owner
+    due: 2026-12-14
+    blocks: [BENCH-007]
+
+  - id: OPEN-BENCH-006
+    question: >
+      Make Node, Python and model pins exact; make verify-pins fail rather than
+      skip these kinds; verify lockfile integrity.
+    owner: owner
+    due: 2026-12-14
+    blocks: [BENCH-001, BENCH-002]
+
+  - id: OPEN-BENCH-007
+    question: >
+      Publish the local model file SHA-256 and exact llama.cpp build; decide
+      whether exact hardware reproduction is claimed or only method
+      reproduction.
+    owner: owner
+    due: 2026-12-14
+    blocks: [BENCH-002, BENCH-013, BENCH-014]
+
+  - id: OPEN-BENCH-008
+    question: >
+      Make assertComparable mandatory, add prompt, harness, model, config and
+      environment dimensions, and reject cross-run tables in docs lint.
+    owner: owner
+    due: 2026-12-14
+    blocks: [BENCH-011, BENCH-012]
+
+  - id: OPEN-BENCH-009
+    question: >
+      Add write-once result storage, a manifest and hash chain, atomic writes
+      and collision-safe run ids.
+    owner: owner
+    due: 2026-12-21
+    blocks: [BENCH-009, BENCH-010]
+
+  - id: OPEN-BENCH-010
+    question: >
+      Add an arm-isolation test covering unique sessions, no shared state, cache
+      flags and disposal failure retention.
+    owner: owner
+    due: 2026-12-21
+    blocks: [BENCH-015]
+
+  - id: OPEN-BENCH-011
+    question: >
+      Review per-arm system prompts and tool contracts for task hints, disclose
+      or equalise them, and version the text with the run.
+    owner: owner
+    due: 2026-12-14
+    blocks: [BENCH-016]
+
+  - id: OPEN-BENCH-012
+    question: >
+      Add a THIRD-PARTY-NOTICES file covering all distributed dependencies.
+    owner: owner
+    due: 2026-12-21
+    blocks: [BENCH-022]
+
+  - id: OPEN-BENCH-013
+    question: >
+      Add a local reproducible secret, PII and private-host scan plus a
+      redaction test for provider errors.
+    owner: owner
+    due: 2026-12-21
+    blocks: [BENCH-020]
+
+  - id: OPEN-BENCH-014
+    question: >
+      Publish the retained 0/3 failed run or its hash so the failed-trial claim
+      is independently auditable.
+    owner: owner
+    due: 2026-12-07
+    blocks: [BENCH-008, BENCH-014]
+
+  - id: OPEN-BENCH-015
+    question: >
+      Link the CI run and artifact that supports the release checklist; avoid
+      hardened language until then.
+    owner: owner
+    due: 2026-12-07
+    blocks: [BENCH-003, BENCH-010, BENCH-020]
